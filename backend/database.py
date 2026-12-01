@@ -67,6 +67,28 @@ class MongoDatabase:
         res = self.cards.update_one(filter={'name': card_data['name']},
                                     update={'$set': card_data}, upsert=upsert)
 
+    def update_cards(self, updates: list[tuple[dict, list[str]]],
+                     batch_size: int = 1000) -> None:
+        """
+        Update many cards in batched writes, inserting any that don't exist.
+
+        :param updates: (card_data, fields_to_remove) pairs. card_data must
+            have a name; its fields are set on the card. fields_to_remove
+            are deleted from the stored card.
+        :param batch_size: number of cards per database round trip
+        """
+        operations = []
+        for card_data, fields_to_remove in updates:
+            assert 'name' in card_data
+            update = {'$set': card_data}
+            if fields_to_remove:
+                update['$unset'] = {field: '' for field in fields_to_remove}
+            operations.append(pymongo.UpdateOne(
+                {'name': card_data['name']}, update, upsert=True))
+        for start in range(0, len(operations), batch_size):
+            self.cards.bulk_write(operations[start:start + batch_size],
+                                  ordered=False)
+
     def insert_card(self, card_data: dict) -> bool:
         """
         Insert a new card object into the "cards" collection.  Returns

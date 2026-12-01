@@ -1,4 +1,8 @@
 module.exports = function(eleventyConfig) {
+    // Cache parsed Liquid templates. Without this, every include (about
+    // 237k card_image.liquid includes per build) re-reads and re-parses the
+    // file, which made the build ~10x slower.
+    eleventyConfig.setLiquidOptions({ cache: true });
     eleventyConfig.addPassthroughCopy("commandernames.json");
     eleventyConfig.addPassthroughCopy("favicon-16x16.png");
     eleventyConfig.addPassthroughCopy("favicon-32x32.png");

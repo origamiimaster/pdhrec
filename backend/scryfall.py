@@ -21,6 +21,9 @@ import tqdm
 
 ALL_PAUPER_COMMANDERS = None
 
+# Scryfall layouts for objects that aren't playable cards
+NON_CARD_LAYOUTS = ('token', 'double_faced_token', 'emblem', 'art_series')
+
 
 def normalize_name(name: str) -> str:
     """
@@ -54,7 +57,6 @@ class ScryfallClient:
     NOTE: With bulk-data-backed lookups (see build_scryfall_index /
     get_card_from_scryfall below), this client is now only exercised for:
       - the small number of cards not found in the bulk index (fallback)
-      - get_card_names_needing_update (set + search queries, not per-card)
       - get_all_paupercommanders (one paginated search, not per-card)
     """
 
@@ -267,9 +269,10 @@ def get_card_from_scryfall(
     """
     scryfall_card_data = None
 
-    # Prefer the bulk index -- no network request required.
-    if card_index is not None and name in card_index:
-        scryfall_card_data = card_index[name]
+    # Prefer the bulk index -- no network request required. The index is
+    # keyed by normalize_name (see build_scryfall_index).
+    if card_index is not None and normalize_name(name) in card_index:
+        scryfall_card_data = card_index[normalize_name(name)]
 
     # Fall back to a live request for cards missing from the bulk snapshot
     # (e.g. brand new releases not yet in that day's bulk data).
@@ -288,6 +291,21 @@ def get_card_from_scryfall(
         card for card in scryfall_card_data
         if normalize_name(card['name']) == normalize_name(name)
     ]
+
+    # Some cards share a name with a token or art-series card (e.g. Llanowar
+    # Elves, Ajani's Pridemate). Ignore those printings, so the image, type
+    # line, mana value and color identity aren't taken from the token. A
+    # name with only such printings (e.g. an art card that a deck lists as
+    # "Garth One-Eye // Garth One-Eye") isn't a playable card, and gets the
+    # not-found placeholder below. Tokens with no real printing (e.g.
+    # "Treasure") keep their token data.
+    real_printings = [card for card in scryfall_card_data
+                      if card.get('layout') not in NON_CARD_LAYOUTS]
+    if real_printings:
+        scryfall_card_data = real_printings
+    elif all(card.get('layout') == 'art_series'
+             for card in scryfall_card_data):
+        scryfall_card_data = []
 
     # No matches, create empty card
     if (
@@ -308,13 +326,14 @@ def get_card_from_scryfall(
             'error': True
         }
 
+    # Computed before choose_image, which re-sorts scryfall_card_data in place
+    released = first_release_date(scryfall_card_data)
+
     # Return dictionary with card information
     return {
         'name': name,
         'image_urls': choose_image(scryfall_card_data),
-        'released': posix_time(
-            scryfall_card_data[0]['released_at']
-        ),
+        'released': released,
         'color_identities': ''.join(
             scryfall_card_data[0]['color_identity']
         ),
@@ -326,6 +345,25 @@ def get_card_from_scryfall(
     }
 
 
+def first_release_date(printings: list[dict]) -> float:
+    """
+    Return when a card was first released, as a POSIX timestamp.
+
+    Printings in previewed-but-unreleased sets have a future released_at and
+    are ignored, unless every printing is in the future (a card that has only
+    been previewed), in which case its earliest future date is returned.
+
+    :param printings: Scryfall printings of a single card
+    :return: POSIX timestamp of the card's earliest released printing
+    """
+    dates = [posix_time(printing['released_at']) for printing in printings
+             if 'released_at' in printing]
+    if not dates:
+        return -1
+    released = [date for date in dates if date <= time.time()]
+    return min(released) if released else min(dates)
+
+
 def choose_image(card_data: list[dict]) -> list[str]:
     """
     Given a list of card objects from Scryfall for a single card, select the
@@ -335,11 +373,24 @@ def choose_image(card_data: list[dict]) -> list[str]:
     :return: a list of urls for the image.
     """
     card_data.sort(key=card_sort_key, reverse=False)
-    if 'image_uris' in card_data[0]:  # Single sided
-        return [card_data[0]['image_uris']['large']]
-    # Double sided
-    return [card_data[0]['card_faces'][0]['image_uris']['large'],
-            card_data[0]['card_faces'][1]['image_uris']['large']]
+    # Printings without images sort last; [] if no printing has one
+    return printing_image_urls(card_data[0])
+
+
+def printing_image_urls(printing: dict) -> list[str]:
+    """
+    Return the large image URLs of a printing: one for a single-faced card,
+    one per face for a double-faced card, or [] if it has no images (e.g.
+    some art-series cards, or a preview not yet scanned).
+    """
+    if 'large' in printing.get('image_uris', {}):  # Single sided
+        return [printing['image_uris']['large']]
+    faces = printing.get('card_faces', [])
+    if len(faces) >= 2 and all('large' in face.get('image_uris', {})
+                               for face in faces[:2]):  # Double sided
+        return [faces[0]['image_uris']['large'],
+                faces[1]['image_uris']['large']]
+    return []
 
 
 def card_sort_key(printing: dict) -> tuple:
@@ -366,11 +417,8 @@ def card_sort_key(printing: dict) -> tuple:
     else:
         img_status = 2
 
-    # Size for single face cards
-    if 'image_uris' in printing:
-        has_large = int('large' not in printing['image_uris'])
-    else:  # Double faced cards
-        has_large = int('large' not in printing['card_faces'][0]['image_uris'])
+    # Printings without a usable large image always sort last
+    no_image = int(not printing_image_urls(printing))
 
     textless = int(printing['textless'])
     border_color = int(printing['border_color'] != 'black')
@@ -391,82 +439,9 @@ def card_sort_key(printing: dict) -> tuple:
 
     masterpiece = int(printing["set_type"] == "masterpiece")
 
-    return (content_warning, language, digital, img_status, has_large,
+    return (no_image, content_warning, language, digital, img_status,
             textless, border_color, secret_lair, masterpiece, promo,
             triangle, num_effects, date, frame)
-
-
-def get_card_names_needing_update(most_recent_update: float) -> Optional[list]:
-    """
-    Queries Scryfall for the name of all cards newly released since the most
-    recent update.
-
-    :param most_recent_update: a unix timestamp representing the newest
-    card's update date.
-    :return: a list of card names.
-    """
-    sets_url = """https://api.scryfall.com/sets"""
-    sets_request = scryfall_client.get(sets_url)
-    if sets_request.status_code != requests.codes.ok:
-        print('Request failed: Get sets to get cards needing update')
-        return None
-    set_data = sets_request.json()['data']
-    # Sort sets from newest to oldest
-    set_data = sorted(set_data,
-                      key=lambda card_set: -posix_time(card_set['released_at']))
-
-    # Find the index of the most recently released set
-    most_recent_index = 0  # Index of most recently released set
-    while most_recent_index < (len(set_data) - 1):
-        set_release = set_data[most_recent_index]['released_at']
-        # If this set was already released, break the loop
-        if posix_time(set_release) < time.time():
-            break
-        most_recent_index += 1
-
-    # Find the index of the most recent set during the last update
-    last_update_index = most_recent_index
-    while last_update_index < (len(set_data) - 1):
-        set_release = set_data[last_update_index]['released_at']
-        # If this set was released in the last update, break the loop
-        if posix_time(set_release) < most_recent_update:
-            break
-        last_update_index += 1
-
-    print(f'Sets to update: {set_data[most_recent_index:last_update_index]}')
-
-    # Filter out art cards:
-    set_data = [card_set
-                for card_set in set_data[most_recent_index:last_update_index]
-                if card_set['set_type'] not in ('memorabilia', 'token')]
-
-    # If no sets need update, return early
-    if len(set_data) == 0:
-        return []
-
-    query = ' or '.join([f"e:{card_set['code']}" for card_set in set_data])
-    query = f'(game:paper or game:mtgo)({query})'
-    sets_request = scryfall_client.get(f'https://api.scryfall.com/cards/search?q={query}')
-    if sets_request.status_code != requests.codes.ok:
-        print('Request failed: Get cards needing update')
-        return None
-    sets_request_data = sets_request.json()
-
-    names_needing_update = []
-    # Add first page of cards
-    for card_data in sets_request_data['data']:
-        names_needing_update.append(card_data['name'])
-    # Add subsequent pages of cards
-    while sets_request_data['has_more']:
-        sets_request = scryfall_client.get(sets_request_data['next_page'])
-        if sets_request.status_code != requests.codes.ok:
-            print('Request failed: Get next page of cards needing update')
-            return None
-        sets_request_data = sets_request.json()
-        for card_data in sets_request_data['data']:
-            names_needing_update.append(card_data['name'])
-
-    return names_needing_update
 
 
 def legal_in_main(scryfall_data: list[dict]) -> bool:
@@ -513,19 +488,30 @@ def legal_as_commander(scryfall_data: list[dict]) -> bool:
     return name in ALL_PAUPER_COMMANDERS
 
 
-def get_all_paupercommanders():
+def get_all_paupercommanders() -> list[str]:
+    """
+    Return the names of all cards Scryfall lists as legal pauper commanders.
+
+    Raises RuntimeError if any page fails: a partial list would mark every
+    missing commander illegal.
+    """
     print("Called get_all_paupercommanders")
-    r = scryfall_client.get(
-        'https://api.scryfall.com/cards/search?q=is:pauperCommander'
-    )
-    if r.status_code != 200:
-        print("Error pulling commanders")
-        print(f"Error status code {r.status_code}")
-        return None
-    names = [x['name'] for x in r.json()['data']]
-    while r.json()['has_more']:
-        r = scryfall_client.get(r.json()['next_page'])
-        names += [x['name'] for x in r.json()['data']]
+    url = 'https://api.scryfall.com/cards/search?q=is:pauperCommander'
+    names = []
+    while url:
+        r = scryfall_client.get(url)
+        if r.status_code != requests.codes.ok:
+            raise RuntimeError(
+                f"Error pulling pauper commanders: status code "
+                f"{r.status_code} for {url}")
+        page = r.json()
+        names += [x['name'] for x in page['data']]
+        url = page['next_page'] if page.get('has_more') else None
+    if page.get('total_cards') is not None and \
+            len(names) != page['total_cards']:
+        raise RuntimeError(
+            f"Pauper commander list incomplete: got {len(names)} of "
+            f"{page['total_cards']}")
     return names
 
 
@@ -533,4 +519,3 @@ if __name__ == '__main__':
     test_card = "Fynn, the Fangbearer"
     test_card_data = make_scryfall_request(test_card)
     print(test_card_data)
-    result = get_card_names_needing_update(1690993022.126658)

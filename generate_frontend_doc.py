@@ -138,6 +138,20 @@ def main():
     with open('frontend/commandernames.json', 'w') as commandernames_file:
         json.dump(commander_names, commandernames_file)
 
+    # Prices (with type lines) are needed to choose which cards each
+    # commander page displays, so generate them before commanders.json
+    save_price_dictionary("frontend/_data/prices.json")
+
+    add_types_to_price_dictionary("frontend/_data/prices.json", all_card_data)
+
+    with open("frontend/_data/prices.json") as prices_file:
+        prices = json.load(prices_file)
+
+    # Keep only the cards commander_gen.liquid displays
+    for commander in commander_data:
+        commander['carddata'] = select_displayed_cards(commander['carddata'],
+                                                       prices)
+
     # Sort commanders by decreasing count and save to file
     commander_data.sort(key=lambda commander: -commander['count'])
     with open('frontend/_data/commanders.json', 'w') as commanders_file:
@@ -153,9 +167,56 @@ def main():
     with open('frontend/_data/staples.json', 'w') as staples_file:
         json.dump(staples, staples_file)
 
-    save_price_dictionary("frontend/_data/prices.json")
 
-    add_types_to_price_dictionary("frontend/_data/prices.json", all_card_data)
+# Card types in the order commander_gen.liquid checks them (first match wins)
+DISPLAY_TYPES = ("Creature", "Instant", "Sorcery", "Land", "Enchantment",
+                 "Artifact")
+# The first TOP_CARDS cards are always shown; after that, up to
+# CARDS_PER_TYPE more of each type in DISPLAY_TYPES
+TOP_CARDS = 60
+CARDS_PER_TYPE = 8
+
+
+def select_displayed_cards(carddata: list, prices: dict) -> list:
+    """
+    Return the cards a commander page displays, in order.
+
+    The page shows the first TOP_CARDS cards, then the next cards of each
+    type in DISPLAY_TYPES until CARDS_PER_TYPE of that type have been shown
+    (cards in the first TOP_CARDS count towards that limit). Cards matching
+    none of the types are only shown in the first TOP_CARDS. A card's type is
+    the first DISPLAY_TYPES entry contained in prices[name][4]; missing prices
+    or type lines match no type.
+
+    This selection used to happen inside commander_gen.liquid, which looped
+    over every card for every commander and dominated the Eleventy build.
+
+    :param carddata: card entries [name, synergy, images, popularity],
+        sorted by decreasing synergy
+    :param prices: the price dictionary written to frontend/_data/prices.json
+    :return: the displayed subset of carddata, in the same order
+    """
+    shown_per_type = {card_type: 0 for card_type in DISPLAY_TYPES}
+    displayed = []
+    for index, card_info in enumerate(carddata):
+        price_info = prices.get(card_info[0])
+        type_line = None
+        if isinstance(price_info, list) and len(price_info) > 4:
+            type_line = price_info[4]
+        card_type = None
+        if isinstance(type_line, (str, list)):
+            card_type = next((t for t in DISPLAY_TYPES if t in type_line),
+                             None)
+
+        if index < TOP_CARDS:
+            displayed.append(card_info)
+            if card_type is not None:
+                shown_per_type[card_type] += 1
+        elif (card_type is not None
+              and shown_per_type[card_type] < CARDS_PER_TYPE):
+            displayed.append(card_info)
+            shown_per_type[card_type] += 1
+    return displayed
 
 
 def add_types_to_price_dictionary(path, all_card_data):
